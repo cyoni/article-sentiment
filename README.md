@@ -1,117 +1,94 @@
 # Press Monitor
 
-This project monitors recent news articles for tracked companies, verifies the articles and sends a daily alert.
+Press Monitor turns news about tracked companies into a searchable portfolio dashboard. It finds press mentions, checks whether each article is about the right company, filters duplicate coverage, and labels approved articles by sentiment.
 
-## What it does
+![Press Monitor portfolio dashboard showing coverage totals, sentiment mix, and companies sorted by article count](docs/screenshots/portfolio-dashboard.png)
 
-- Finds recent Google News RSS results for active companies
-- Resolves Google News links to publisher URLs
-- Verifies company relevance before checking for duplicate events
-- Classifies approved articles as positive, negative, or neutral
-- Sends uncertain or failed cases to manual review
-- Creates a daily email digest of newly classified articles
-- Shows completed coverage from the last 90 days in the dashboard
+## Try the dashboard
 
-## Requirements
-
-- Node.js 22.5 or newer
-- Ollama, with `qwen3.5:9b` available locally
-
-## Run the project
+Use Node.js 22.12 or later in the Node 22 series, or a newer supported release.
 
 ```bash
-npm install
-ollama run qwen3.5:9b --think=false
+npm ci
+npm run ui:build
+npm run ui:start
 ```
 
-The local database is `job/data/ourcrowd.db`. If it is missing, create it and seed the companies:
+Open [http://localhost:3001](http://localhost:3001). The demo uses the bundled SQLite database and runs without Ollama or email credentials. The dashboard shows a rolling 90-day window of completed analysis. Older sample articles age out of that window.
+
+1. Turn on **With coverage only** and sort by **Most negative mentions** to find companies to investigate.
+2. Open a company and filter its articles by **Positive**, **Neutral**, or **Negative**. Search by headline or publisher to narrow the list.
+3. Open an article to read the original publisher’s coverage.
+
+![Company coverage page showing publisher links and an active sentiment filter](docs/screenshots/company-coverage.png)
+
+Use `npm run ui:dev` for frontend development with hot reload.
+
+## How it works
+
+```mermaid
+flowchart LR
+    RSS["Google News RSS"] --> Verify["Company match and duplicate check"]
+    Verify --> Score["Sentiment classification"]
+    Verify --> Review["Flag for review"]
+    Score --> Review
+    Score --> DB[("SQLite")]
+    DB --> Dashboard["React dashboard"]
+    DB --> Digest["Optional daily email"]
+```
+
+- **Discovery** searches recent Google News RSS results and resolves links to publisher URLs. An unresolved result stays in the candidate table with a review flag.
+- **Verification** fetches publisher text and checks [company relevance](server/jobs/verification/news-company-match.prompt.txt) before [comparing events](server/jobs/verification/news-duplicate-check.prompt.txt). The comparison uses up to five approved articles from the previous seven days. A separate event on a related topic can still count as new coverage.
+- **Sentiment** uses [a separate prompt](server/jobs/sentiment/news-sentiment.prompt.txt) to classify approved articles as positive, neutral, or negative. Results below 0.70 confidence are flagged in SQLite and excluded from the dashboard’s completed coverage.
+- **Alerts** create a daily digest of newly classified articles. SQLite stores the delivery status and article membership, and the job sends an idempotency key with the email request.
+
+The review flags are stored in the database. The dashboard displays completed coverage and currently has no review queue.
+
+## Code organization
+
+| Location | Responsibility |
+| --- | --- |
+| [`ui/src/pages/`](ui/src/pages) and [`ui/src/components/`](ui/src/components) | React and TypeScript views with reusable search, tables, pagination, and loading or error states |
+| [`server/api/`](server/api) | Express routes for the portfolio and individual company coverage |
+| [`server/jobs/`](server/jobs) | Search, verification, sentiment, and email workflows, with prompts beside their classifiers |
+| [`server/clients/`](server/clients) | Publisher fetching and the shared Ollama client, including timeouts and retry handling |
+| [`server/db/`](server/db) and [`server/migrations/`](server/migrations) | SQLite queries, schema migrations, and local company seeding |
+
+## Run the news pipeline
+
+Start Ollama with `qwen3.5:9b` available locally. To create an independent database and run the pipeline with email delivery disabled:
 
 ```bash
+export NEWS_DATABASE_PATH="$(mktemp -d)/press-monitor.db"
 npm run db:migrate
 npm run db:seed
+NEWS_ALERT_DRY_RUN=1 npm run news:pipeline
+npm run ui:start
 ```
 
-The default seed file is `job/data/seed/ourcrowd_companies.txt`. If it is in a different location, set `OURCROWD_COMPANIES_FILE` before running the seed job.
+Run the server from the same shell so it reads the database you populated. The seed command loads company metadata. The pipeline populates coverage from live sources.
 
-Start the dashboard:
+| Setting | Purpose |
+| --- | --- |
+| `NEWS_DATABASE_PATH` | Database path shared by the API, jobs, migrations, and seed command |
+| `COMPANIES_FILE` | Optional seed file. Accepts JSON or one company name per line in a text file |
+| `OLLAMA_URL`, `OLLAMA_MODEL` | Override the local chat endpoint or default model |
+| `NEWS_ALERT_DRY_RUN=1` | Preview the digest with email delivery disabled |
+| `AISEND_API_KEY`, `ALERT_RECIPIENT_EMAIL`, `AISEND_FROM_EMAIL` | Configure live digest delivery |
+
+## Design decisions and production work
+
+- **Coverage quality.** RSS surfaced more small-company coverage than the news APIs evaluated for this project. It also introduces rate limits and publisher pages that block bots, require JavaScript, or sit behind paywalls. Verification flags cases where usable article text is unavailable because a headline alone is weak evidence.
+- **Classification reliability.** Company relevance, event duplication, and sentiment have separate prompts. The Ollama client validates structured responses and retries transient or invalid responses once. The jobs record model responses and errors in `llm_logs` so decisions can be inspected. In the initial comparison with Llama 3.1:8b, Qwen 3.5:9b was slower but produced more reliable results on the project’s examples.
+- **Worker concurrency.** SQLite keeps local setup simple. For a multi-worker deployment, use PostgreSQL with transactional job claims and bounded retries. Make article approval and candidate linking one transaction, and verify retry behavior for digest delivery before running parallel workers.
+- **Operations.** Run collection, classification, and delivery as scheduled workers separate from the read-only dashboard API. Record last successful runs, stage counts, and failure reasons so operators can distinguish stale data from a quiet news cycle.
+
+## Development with AI tools
+
+AI assisted with the TypeScript migration, React component design, and backend refactoring. One example was consolidating duplicate Ollama request code from verification and sentiment into a shared client. The sentiment test simulates an HTTP 503 followed by a valid response and checks that the job retries, saves the classification, and writes a successful log entry.
 
 ```bash
-npm run ui:dev
+npm run check
 ```
 
-Open `http://localhost:5173`.
-Run the full pipeline:
-
-`npm run news:pipeline`
-
-## Configuration
-
-Email alerts are optional. Set these variables to enable them:
-
-```bash
-AISEND_API_KEY=...
-ALERT_RECIPIENT_EMAIL=you@example.com
-AISEND_FROM_EMAIL=sender@example.com
-```
-
-## Pipeline
-
-### 1. News search
-
-The search job queries Google News RSS using `"{company name}" company when:2d`. The original RSS URL is stored in `rss_url`. The RSS does not show the news source url, so we use a library to resolve the publisher URL, and it is stored in `canonical_url`.
-
-Search check for duplicates based on the url URL before inserting candidates. If a Google News URL cannot be resolved, the candidate stays in the database with `needs_review = 1` rather than being passed to the verifier.
-
-Limitations:
-
-1. Sometimes Google blocks requests with too-many-requests code. I tried to minimize the concurrent requests to 2, which helps, but Google can rate limit us anyway.
-
-2. The verification step needs the article's content before passing it to the LLM. The issue is some news sources use client side rendering, or use paywall or block bots, so I preferred to skip those articles because we can't reliabily rely only on titles when we classify.
-
-### 2. Verification
-
-Verification is intentionally split into two LLM calls:
-
-1. [news-company-match.txt](job/prompts/news-company-match.txt) decides whether the candidate is mainly about the tracked company.
-2. [news-duplicate-check.txt](job/prompts/news-duplicate-check.txt) runs only for relevant candidates and checks whether the candidate covers the same concrete event as a recent approved article.
-
-Before verification, the job fetches the publisher page again and removes common page noise such as navigation, ads, newsletter blocks, and related-content sections. It compares against up to five approved articles from the last seven days.
-
-`same_event` means duplicate coverage of the same concrete event. `related_topic` means a similar subject but a separate event. `different` means there is no meaningful event relationship. `not_applicable` is used when there are no approved articles to compare.
-
-Company match and duplicate confidence must be at least 0.80. I implemented one retry on Ollama failures. 403 responses, repeated failures, missing content, low confidence go to manual review.
-Approved articles are saved to articles, and model calls and errors are logged in llm_logs.
-
-### 3. Sentiment
-
-[news-sentiment.txt](job/prompts/news-sentiment.txt) classifies approved articles as `positive`, `negative`, or `neutral`. The sentiment threshold is `0.70`; lower-confidence results receive `sentiment_status = 'needs_review'`.
-
-The sentiment job retries Ollama failures, empty replies, and invalid JSON or schema results once. It also re-attempts articles with `sentiment_status = 'error'` on later runs. It does not overwrite completed sentiment.
-
-### 4. Alerts
-
-The alert job groups newly completed articles into one AISEND digest per day. It stores alert state and linked articles in `alerts` and `alert_articles`, so a successfully sent digest is not sent again. The digest groups articles by sentiment and includes the publisher link and confidence score.
-
-## Data model
-
-- `companies` — tracked companies and their metadata
-- `candidates` — discovered articles before relevance/duplicate verification
-- `articles` — approved coverage and sentiment results
-- `llm_logs` — prompts, responses, errors, and durations for LLM calls
-- `alerts` and `alert_articles` — daily digest delivery and article membership
-
-Candidate `status` values are `pending`, `relevant`, and `not_relevant`. Candidates also use `needs_review` for cases requiring a person to decide. Article `sentiment_status` values are `pending`, `completed`, `needs_review`, and `error`.
-
-## Dashboard
-
-The dashboard includes every active company, including companies with no recent coverage. It shows only articles with completed sentiment from the rolling 90-day window. Company pages link to the original publisher articles.
-
-## Architecture notes
-
-1. AI coding assistent chat: https://chatgpt.com/s/cx_6abe2d439cc08191a16c1a5023230c93
-
-2. I tried news APIs such as NewsAPI and GNews, but they did not provide enough coverage for smaller startups. Google News RSS gave better results and allowed me to search a recent time window. The tradeoff is that Google News links must be decoded before the publisher content can be fetched, and some publishers still return HTTP 403 or HTTP 429.
-
-3. I chose SQLite because it is simple and fits this assignment. For a production system I would use PostgreSQL.
-
-4. I tested Llama 3.1:8b and Qwen 3.5:9b against company matching, duplicate detection, sentiment, confidence, and response time. Qwen was a little slower, but it gave me more reliable results, so I chose it. The model uses structured JSON, temperature 0, and thinking disabled. That makes the process more consistent, but uncertain cases still go to manual review instead of being forced into a classification.
+This runs backend and frontend type checks, automated tests, and the production frontend build. The tests use temporary SQLite databases and mock external responses.
